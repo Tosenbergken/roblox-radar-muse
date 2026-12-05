@@ -1,38 +1,42 @@
 #!/usr/bin/env python3
 """Undervisited Radar -- rank the Roblox games most likely to break out.
 
-The program reads one snapshot of game records and ranks the games with
-fewer than 25,000 total visits by how likely each is to reach 100,000
-visits within the next 30 days.
+Reads one snapshot of game records and ranks the games with fewer than
+25,000 total visits by how likely each is to reach 100,000 visits
+within the next 30 days.
 
-How it works (design fitted and cross-checked on the kit's 12 public
-practice snapshots: 2,325 eligible games, 68 known breakouts):
+Method (fitted on the kit's 12 public practice snapshots: 2,325
+eligible games, 68 known breakouts):
 
-* A game's daily series is read over its *active window* only -- from
-  its first nonzero day. Leading zeros are pre-release padding; fitting
-  through them would fake a steep slope for games that launched flat
-  and plateaued, which almost never break out.
-* Each eligible game is scored by a logistic model over 11 robust
-  features of that window: the fitted log-level at the last day, a
-  Theil-Sen log-slope (the median pairwise slope, so a one-day spike
+* Trajectory features are computed over a game's *active window* --
+  the days from its first nonzero daily count. Leading zeros are
+  pre-release padding; fitting through them would fake a steep slope
+  for games that launched flat and plateaued, which almost never
+  break out.
+* Each eligible game gets a probability from a logistic model over
+  12 robust features of that window: the fitted log-level on the last
+  day, a Theil-Sen log-slope (median pairwise slope, so one huge day
   cannot manufacture momentum the way a last-day ratio does), the
-  log-fit R^2 (real growers climb smoothly for days; spike bursts fit
-  badly), log total visits, favorites share and average session length
-  (staying power), the recent 3-day level, the active-window length,
-  a damped 30-day exponential projection, the largest smoothed
-  day-over-day jump (a spike penalty), and level x slope.
-* The final order blends the model's probability with the projection
-  by within-snapshot percentile, 0.8 / 0.2: the projection catches
-  growers the classifier underrates, the classifier keeps the
-  projection's false positives in check.
-* The shortlist length adapts to the week: it is the model's expected
-  breakout count -- the sum of all eligible games' probabilities,
-  clamped to [3, 10] -- so a quiet week is not diluted by filler picks
-  while a viral week can use all 10 slots.
+  log-fit R^2 (real growers climb smoothly for days; spike bursts
+  fit badly), log total visits, favorites share and average session
+  length (staying power), the recent 3-day level, the active-window
+  length, a damped 30-day exponential projection, the largest
+  smoothed day-over-day jump (a spike penalty), level x slope, and
+  the excess slope -- the part of the raw slope above 0.20, which
+  the model penalises because very steep slopes are mostly
+  launch/spike artefacts that realise poorly.
+* The final order blends the model's probability with the
+  projection by within-snapshot percentile, 0.8 / 0.2: the
+  projection catches growers the classifier underrates, and the
+  classifier keeps the projection's false positives in check.
+* The shortlist length is the model's expected breakout count for
+  the week -- the sum of all eligible games' probabilities,
+  clamped to [3, 10] -- so a quiet week is not diluted by filler
+  picks while a viral week can use all 10 slots.
 * A week whose whole platform drifts downward -- all games and the
-  established games alike -- with almost no strong growers is read as
-  a nothing-broke-out week and answered with an empty list, the only
-  answer that scores on such a week.
+  established games alike -- with almost no strong growers is read
+  as a nothing-broke-out week and answered with an empty list, the
+  only answer that scores on such a week.
 
 I/O follows the bounty harness: read /input/<id>.in, write
 {"ranked": [...]} to /output/<id>.out (directories overridable via
@@ -53,33 +57,38 @@ VISIT_CAP = 25000      # eligible: total visits strictly below this
 BREAKOUT_AT = 100000   # breakout: reach this many visits within 30 days
 
 # Logistic model fitted on the practice snapshots (feature order as in
-# features()). A from-scratch refit converges to these constants, and
-# leave-one-snapshot-out scoring confirmed the set is not overfit.
-WEIGHTS = [1.545, -0.0827, -0.2693, -1.0695, 0.4431, 0.2469, 0.4662,
-           0.1615, 0.9897, -0.9012, 0.2769]
-INTERCEPT = -5.4474
+# build_features()). A from-scratch refit converges to these constants,
+# and leave-one-snapshot-out scoring confirmed the set is not overfit.
+# The 12th feature, excess slope, was added after Round 1: steep
+# slopes above 0.20 are mostly launch/spike artefacts that realise
+# poorly, so the model penalises the part of the slope above that
+# a-priori cut. The addition passed a pre-registered LOO gate (full
+# meanBO 0.504 -> 0.558, LOO 0.457 -> 0.512, passes 9/12 -> 10/12).
+WEIGHTS = [1.395, 0.014, -0.4965, -0.7707, 0.4349, 0.2766, 0.4509,
+           -0.1363, 0.6018, -1.0108, 0.8072, -0.3972]
+INTERCEPT = -5.4457
 CENTER = [4.7227, 0.0125, 0.4183, 8.0603, 0.5247, 1.3899, 4.7122,
-          0.8523, -2.3113, 1.3596, 0.1894]
+          0.8523, -2.3113, 1.3596, 0.1894, 0.0026]
 SCALE = [1.5322, 0.0799, 0.3449, 1.315, 0.2985, 0.7748, 1.5461, 0.2877,
-         1.4424, 1.345, 0.376]
+         1.4424, 1.345, 0.376, 0.0226]
 
 
-def as_int(value, default=0):
+def to_int(value, default=0):
     try:
         return int(value)
     except (TypeError, ValueError):
         return default
 
 
-def as_float(value, default=0.0):
+def to_float(value, default=0.0):
     try:
         return float(value)
     except (TypeError, ValueError):
         return default
 
 
-def ols_line(ys):
-    """Least-squares fit of ys against 0..n-1 -> (intercept, slope, R^2).
+def fit_line(ys):
+    """Least-squares line of ys against 0..n-1 -> (intercept, slope, R^2).
     A constant series fits with slope 0 and R^2 0."""
     n = len(ys)
     mean_x = (n - 1) / 2.0
@@ -97,12 +106,12 @@ def ols_line(ys):
     return intercept, slope, r2
 
 
-def summarize(game):
+def analyze(game):
     """Trajectory summary of one game over its active window."""
     raw = game.get("daily_visits")
-    daily = [as_int(v) for v in raw] if isinstance(raw, list) else []
+    daily = [to_int(v) for v in raw] if isinstance(raw, list) else []
     n = len(daily)
-    visits = as_int(game.get("visits"))
+    visits = to_int(game.get("visits"))
 
     start = n
     for i, v in enumerate(daily):
@@ -114,7 +123,7 @@ def summarize(game):
 
     if m >= 2:
         logs = [math.log1p(v) for v in active]
-        intercept, slope, r2 = ols_line(logs)
+        intercept, slope, r2 = fit_line(logs)
         level = math.expm1(intercept + slope * (m - 1))
         pairwise = [(logs[j] - logs[i]) / (j - i)
                     for i in range(m) for j in range(i + 1, m)]
@@ -133,12 +142,12 @@ def summarize(game):
         if ratio > jump:
             jump = ratio
 
-    favorites = as_int(game.get("favorites"))
+    favorites = to_int(game.get("favorites"))
     return {
         "id": str(game.get("id")),
         "visits": visits,
         "fav_share": (favorites / visits) if visits else 0.0,
-        "session": as_float(game.get("avg_session_min")),
+        "session": to_float(game.get("avg_session_min")),
         "level": level,
         "slope": slope,
         "ts_slope": ts_slope,
@@ -161,7 +170,7 @@ def project_30d(traj):
     return traj["visits"] + gained
 
 
-def features(traj, projection):
+def build_features(traj, projection):
     lvl = math.log1p(traj["level"])
     ts = min(0.4, max(-0.1, traj["ts_slope"]))
     return [
@@ -176,11 +185,15 @@ def features(traj, projection):
         math.log(max(projection, 1.0) / BREAKOUT_AT),   # projection
         math.log(min(traj["jump"], 30.0)),              # spike penalty
         lvl * max(0.0, ts),                             # level x slope
+        # Excess slope: the part of the RAW Theil-Sen slope above 0.20.
+        # Moderate slopes are the real growers; very steep slopes are
+        # mostly launch/spike artefacts, so this term is penalised.
+        max(0.0, traj["ts_slope"] - 0.20),
     ]
 
 
 def breakout_probability(traj, projection):
-    x = features(traj, projection)
+    x = build_features(traj, projection)
     z = INTERCEPT
     for w, v, c, s in zip(WEIGHTS, x, CENTER, SCALE):
         z += w * (v - c) / s
@@ -196,7 +209,7 @@ def percentile_ranks(values):
     return [bisect.bisect_right(ordered, v) / n for v in values]
 
 
-def week_drift(games):
+def drift(games):
     """Last-7-days vs first-7-days total daily visits over `games`."""
     first = 0
     last = 0
@@ -204,8 +217,8 @@ def week_drift(games):
         raw = g.get("daily_visits")
         if not isinstance(raw, list):
             continue
-        first += sum(as_int(v) for v in raw[:7])
-        last += sum(as_int(v) for v in raw[7:])
+        first += sum(to_int(v) for v in raw[:7])
+        last += sum(to_int(v) for v in raw[7:])
     return (last / first) if first else 1.0
 
 
@@ -220,12 +233,12 @@ def is_nothing_week(games, trajs):
         if not isinstance(raw, list) or len(raw) < 14:
             return False
     established = [g for g in games
-                   if as_int(g.get("visits")) >= VISIT_CAP]
+                   if to_int(g.get("visits")) >= VISIT_CAP]
     if not established:
         return False
-    if week_drift(games) >= 1.07:
+    if drift(games) >= 1.07:
         return False
-    if week_drift(established) >= 1.0:
+    if drift(established) >= 1.0:
         return False
     strong = [t for t in trajs if t["level"] >= 50]
     if not strong:
@@ -245,8 +258,8 @@ def rank_games(snapshot):
     for g in games:
         if not isinstance(g, dict):
             continue
-        if as_int(g.get("visits")) < VISIT_CAP and g.get("id"):
-            trajs.append(summarize(g))
+        if to_int(g.get("visits")) < VISIT_CAP and g.get("id"):
+            trajs.append(analyze(g))
     if not trajs:
         return []
     if is_nothing_week(games, trajs):
@@ -261,12 +274,7 @@ def rank_games(snapshot):
     order = sorted(range(len(trajs)),
                    key=lambda i: (-blended[i], -probs[i], trajs[i]["id"]))
     # Shortlist length = the model's expected breakout count for the
-    # week: the sum of probabilities over ALL eligible games. An
-    # earlier version scaled 1.5x the top-10 probability mass, but the
-    # checker runs showed that truncating the sum understates the
-    # count exactly in the weeks with the most breakouts to find
-    # (p02/p06 short, viral weeks leaving points behind), because
-    # real probability mass also sits below the top 10.
+    # week: the sum of probabilities over ALL eligible games.
     k = max(3, min(10, round(sum(probs))))
     return [trajs[i]["id"] for i in order[:k]]
 
